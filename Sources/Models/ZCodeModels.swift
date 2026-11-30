@@ -1141,6 +1141,37 @@ public struct SubagentPaneState: Equatable {
     public var errorText: String?
 }
 
+/// A shell command the agent left running in the background (`backgroundWorks[kind=bash]`).
+public struct BackgroundTerminalWork: Identifiable, Codable, Equatable {
+    /// Host `workId`; also the `cancelBackgroundWork` / `backgroundBashOutputV4` key.
+    public var id: String
+    public var title: String
+    public var status: String
+    public var startedAt: Date?
+    public var cancellable: Bool
+
+    public init(id: String, title: String, status: String = "running", startedAt: Date? = nil, cancellable: Bool = true) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.startedAt = startedAt
+        self.cancellable = cancellable
+    }
+}
+
+public struct BackgroundTerminalOutput: Equatable {
+    public var output: String
+    public var isRunning: Bool
+    public var truncated: Bool
+
+    public init?(json: [String: Any]) {
+        guard (json["kind"] as? String) == "output" else { return nil }
+        output = (json["output"] as? String) ?? ""
+        isRunning = (json["status"] as? String) == "running"
+        truncated = (json["truncated"] as? Bool) ?? false
+    }
+}
+
 public struct SubagentSessionRun: Identifiable, Codable, Equatable {
     public var id: String
     public var title: String
@@ -1236,6 +1267,8 @@ public struct AgentTaskSession: Identifiable, Codable, Equatable {
     /// Live session activity (`__zcodeSessionActivity.phase`); nil when the host reports no activity.
     public var activityPhase: String? = nil
     public var hasBackgroundWork: Bool = false
+    /// Running background shell commands (`backgroundWorks` with `kind == "bash"`).
+    public var backgroundTerminals: [BackgroundTerminalWork] = []
 
     /// `task.title || (forkedFromTaskId ? "Forked task" : "New task")`.
     public var displayTitle: String {

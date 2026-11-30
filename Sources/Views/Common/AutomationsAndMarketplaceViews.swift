@@ -652,6 +652,8 @@ public struct ZCodeUnifiedTaskStatusPanelView: View {
         session.subagentRuns.filter(\.isRunning).count
     }
 
+    @State private var openedTerminal: BackgroundTerminalWork?
+
     public var body: some View {
         ZStack(alignment: .topTrailing) {
             ScrollView(.vertical, showsIndicators: true) {
@@ -662,6 +664,9 @@ public struct ZCodeUnifiedTaskStatusPanelView: View {
                     }
                     if !session.goals.isEmpty {
                         goalSection
+                    }
+                    if !session.backgroundTerminals.isEmpty {
+                        terminalsSection
                     }
                     if !session.subagentRuns.isEmpty {
                         agentsSection
@@ -686,6 +691,9 @@ public struct ZCodeUnifiedTaskStatusPanelView: View {
         .shadow(color: .black.opacity(0.42), radius: 18, y: 6)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unifiedTaskStatusPanel")
+        .sheet(item: $openedTerminal) { work in
+            BackgroundTerminalOutputSheet(store: store, sessionId: session.id, work: work)
+        }
     }
 
     private var topRightControls: some View {
@@ -932,6 +940,74 @@ public struct ZCodeUnifiedTaskStatusPanelView: View {
         }
     }
 
+    /// Desktop status-panel "Terminals" section (`r4t` / `n4t`): commands the agent left running in the background.
+    private var terminalsSection: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 7) {
+                    Text("Terminals")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.foreground)
+                    let longest = session.backgroundTerminals.compactMap(\.startedAt).map { context.date.timeIntervalSince($0) }.max()
+                    Text([longest.map(Self.compactElapsed), "\(session.backgroundTerminals.count) running"].compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(palette.foregroundSubtle)
+                        .monospacedDigit()
+                    Spacer()
+                }
+
+                ForEach(session.backgroundTerminals) { work in
+                    HStack(alignment: .top, spacing: 10) {
+                        Button {
+                            openedTerminal = work
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 13.5, weight: .regular))
+                                    .foregroundStyle(palette.foregroundSubtle)
+                                    .frame(width: 18, height: 20)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(work.title)
+                                        .font(.system(size: 14, weight: .regular))
+                                        .foregroundStyle(palette.foreground)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    if let started = work.startedAt {
+                                        Text(Self.runningFor(context.date.timeIntervalSince(started)))
+                                            .font(.system(size: 12.5, weight: .regular))
+                                            .foregroundStyle(palette.foregroundSubtle)
+                                            .monospacedDigit()
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open output of \(work.title)")
+                        .accessibilityIdentifier("statusTerminalRow_\(work.id)")
+
+                        if work.cancellable {
+                            Button {
+                                store.playImpactHaptic(.light)
+                                store.cancelBackgroundWork(workId: work.id)
+                            } label: {
+                                Label("Stop", systemImage: "stop.fill")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.foregroundSubtle)
+                                    .padding(.horizontal, 9)
+                                    .frame(minHeight: 30)
+                                    .background(palette.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("statusTerminalStop_\(work.id)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var agentsSection: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             VStack(alignment: .leading, spacing: 11) {
@@ -1009,6 +1085,90 @@ public struct ZCodeUnifiedTaskStatusPanelView: View {
     static func compactElapsed(_ interval: TimeInterval) -> String {
         let total = max(0, Int(interval))
         return total < 60 ? "\(total)s" : "\(total / 60)m \(total % 60)s"
+    }
+}
+
+// MARK: - Background terminal output (desktop `backgroundBashOutput` tab)
+
+struct BackgroundTerminalOutputSheet: View {
+    @Bindable var store: AppStore
+    let sessionId: String
+    let work: BackgroundTerminalWork
+    @Environment(\.zcodePalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+    @State private var output: BackgroundTerminalOutput?
+    @State private var loadFailed = false
+
+    private static let bottomID = "terminal-output-bottom"
+
+    private var stillListed: Bool {
+        store.sessions.first(where: { $0.id == sessionId })?.backgroundTerminals.contains(where: { $0.id == work.id }) ?? false
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView([.vertical]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let output {
+                            Text(output.output.isEmpty ? "No output yet." : output.output)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(output.output.isEmpty ? palette.foregroundSubtle : palette.foreground)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if output.truncated {
+                                Text("Output truncated. Showing the latest part only.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(palette.foregroundSubtle)
+                                    .padding(.top, 8)
+                            }
+                        } else if loadFailed {
+                            Text("Output isn't available for this command.")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.foregroundSubtle)
+                        } else {
+                            ProgressView().frame(maxWidth: .infinity)
+                        }
+                        Color.clear.frame(height: 1).id(Self.bottomID)
+                    }
+                    .padding(14)
+                }
+                .onChange(of: output?.output) { _, _ in
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .background(palette.background)
+            .accessibilityIdentifier("backgroundTerminalOutput")
+            .navigationTitle(work.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if work.cancellable, stillListed {
+                        Button(role: .destructive) {
+                            store.cancelBackgroundWork(workId: work.id)
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                        .accessibilityIdentifier("backgroundTerminalStop")
+                    }
+                }
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                if let next = await store.backgroundTerminalOutput(sessionId: sessionId, workId: work.id) {
+                    output = next
+                    loadFailed = false
+                    if !next.isRunning { return }
+                } else if output == nil {
+                    loadFailed = true
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 }
 

@@ -13,6 +13,8 @@ public struct AgentChatCanvasView: View {
     /// Transcript stickiness: true while the reader is parked at the newest content (streaming follows it),
     /// false once the reader deliberately scrolls up into history.
     @State private var isPinnedToTranscriptBottom: Bool = true
+    @State private var isUserScrollingTranscript: Bool = false
+    @State private var isTranscriptNearBottom: Bool = true
     /// Geometry used to tell "content grew" (keep following) from "reader scrolled up" (stop following).
     @State private var transcriptViewportTopY: CGFloat = 0
     @State private var transcriptViewportBottomY: CGFloat = 0
@@ -148,8 +150,27 @@ public struct AgentChatCanvasView: View {
                                             )
                                         }
                                     )
+                                    .background(ScrollDragObserver(
+                                        nearBottomDistance: Self.transcriptPinExitDistance,
+                                        onUserScrollingChange: { scrolling, nearBottom in
+                                            handleTranscriptUserScroll(scrolling, nearBottom: nearBottom)
+                                        },
+                                        onNearBottomChange: { nearBottom in
+                                            isTranscriptNearBottom = nearBottom
+                                        }
+                                    ))
                                 }
                                 .scrollDismissesKeyboard(.interactively)
+                                .overlay(alignment: .bottom) {
+                                    if showsJumpToLatest(session) {
+                                        jumpToLatestButton {
+                                            isPinnedToTranscriptBottom = true
+                                            scrollTranscriptToBottom(proxy, animated: true, redrawPasses: 2)
+                                        }
+                                        .padding(.bottom, chatBottomContentInset(session) + 8)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                                    }
+                                }
                                 .background(
                                     GeometryReader { proxy in
                                         Color.clear
@@ -749,11 +770,44 @@ public struct AgentChatCanvasView: View {
         transcriptLastViewportBottomY = nil
     }
 
+    private var transcriptDistanceFromBottom: CGFloat? {
+        guard transcriptViewportBottomY > 0, transcriptContentBottomY > 0 else { return nil }
+        let inset = store.activeSession.map(chatBottomContentInset) ?? 12
+        return transcriptContentBottomY + inset - transcriptViewportBottomY
+    }
+
+    /// The reader's finger owns the transcript: any touch-driven scroll stops streaming auto-follow at once, and
+    /// releasing near the newest row resumes it. Deltas arriving mid-drag must never yank the reader back down.
+    private func handleTranscriptUserScroll(_ scrolling: Bool, nearBottom: Bool) {
+        isUserScrollingTranscript = scrolling
+        isTranscriptNearBottom = nearBottom
+        isPinnedToTranscriptBottom = !scrolling && nearBottom
+    }
+
+    private func showsJumpToLatest(_ session: AgentTaskSession) -> Bool {
+        !isPinnedToTranscriptBottom && !isTranscriptNearBottom && !session.messages.isEmpty
+    }
+
+    private func jumpToLatestButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.foreground)
+                .frame(width: 36, height: 36)
+                .background(palette.card, in: Circle())
+                .overlay(Circle().strokeBorder(palette.border, lineWidth: 1))
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Scroll to latest")
+        .accessibilityIdentifier("chatJumpToLatest")
+    }
+
     /// Distinguishes content growth (keep following the stream) from a deliberate scroll-up (stop following).
     private func refreshTranscriptPinState() {
-        guard transcriptViewportBottomY > 0, transcriptContentBottomY > 0 else { return }
-        let inset = store.activeSession.map(chatBottomContentInset) ?? 12
-        let distance = transcriptContentBottomY + inset - transcriptViewportBottomY
+        guard let distance = transcriptDistanceFromBottom else { return }
+        // While the reader drags or flings, the touch handler owns the pin state.
+        guard !isUserScrollingTranscript else { return }
 
         let previousDistance = transcriptLastDistance
         let previousHeight = transcriptLastContentHeight
@@ -772,7 +826,7 @@ public struct AgentChatCanvasView: View {
         let viewportDelta = transcriptViewportBottomY - previousViewport
         let readerScrollUpDelta = (distance - previousDistance) - heightGrowth + viewportDelta
 
-        if distance <= Self.transcriptPinEnterDistance {
+        if distance <= Self.transcriptPinEnterDistance, isTranscriptNearBottom {
             isPinnedToTranscriptBottom = true
         } else if distance > Self.transcriptPinExitDistance, readerScrollUpDelta > 0.5 {
             isPinnedToTranscriptBottom = false

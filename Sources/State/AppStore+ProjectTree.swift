@@ -63,6 +63,7 @@ extension AppStore {
                 task.activityPhase = existing.activityPhase
                 task.hasBackgroundWork = existing.hasBackgroundWork
                 task.subagentRuns = existing.subagentRuns
+                task.backgroundTerminals = existing.backgroundTerminals
                 task.contextUsage = existing.contextUsage
                 task.goals = existing.goals
                 if existing.updatedAt > task.updatedAt, existing.status == .running { task.updatedAt = existing.updatedAt }
@@ -77,6 +78,7 @@ extension AppStore {
             lhs.position == rhs.position ? lhs.id < rhs.id : lhs.position < rhs.position
         }
         sessions = next
+        v4ReassertLiveConfig()
         sidebarTreeLoaded = true
         applyControllerActivities()
         if liveSync.controller.subscriptionId != nil {

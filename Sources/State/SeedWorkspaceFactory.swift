@@ -394,7 +394,7 @@ public enum SeedWorkspaceFactory {
     }
 
     public static func defaultSessions() -> [AgentTaskSession] {
-        let mainSession = AgentTaskSession(
+        var mainSession = AgentTaskSession(
             id: "task-rpc-refactor",
             traceId: "trc_98f1204e",
             projectId: "proj-zcode-core",
@@ -984,6 +984,9 @@ public enum SeedWorkspaceFactory {
             checkpoints: []
         )
 
+        mainSession.backgroundTerminals = [
+            BackgroundTerminalWork(id: "work-dev-server", title: "npm run dev -- --port 5173", startedAt: Date().addingTimeInterval(-410))
+        ]
         return [pinnedRelayTask, mainSession, pinnedPluginTask, approvalSession, gatewayActiveTask, archivedSession]
     }
 

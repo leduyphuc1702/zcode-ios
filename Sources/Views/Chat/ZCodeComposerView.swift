@@ -534,9 +534,15 @@ public struct ZCodeComposerView: View {
     @ViewBuilder
     private var composerShellRegion: some View {
         let queuedItems = store.activeSession?.queuedPrompts ?? []
-        if !queuedItems.isEmpty {
+        let unsentItems = store.activeSessionOutbox
+        if !queuedItems.isEmpty || !unsentItems.isEmpty {
             VStack(spacing: 0) {
-                nestedPromptQueueSection(queuedItems)
+                if !unsentItems.isEmpty {
+                    outboxSection(unsentItems)
+                }
+                if !queuedItems.isEmpty {
+                    nestedPromptQueueSection(queuedItems)
+                }
                 innerComposerBox
             }
             .padding(4)
@@ -640,6 +646,86 @@ public struct ZCodeComposerView: View {
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("queuedPromptRow_\(item.id)")
+    }
+
+    // MARK: - Unsent prompts (offline outbox)
+
+    private func outboxSection(_ items: [OutboxPrompt]) -> some View {
+        VStack(spacing: 4) {
+            ForEach(items) { item in
+                outboxRowView(item)
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    private func outboxRowView(_ item: OutboxPrompt) -> some View {
+        let failed = item.rejection != nil
+        return HStack(spacing: 8) {
+            Image(systemName: failed ? "exclamationmark.circle" : "clock.arrow.circlepath")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(failed ? palette.destructive : palette.foregroundSubtle)
+                .frame(width: 16)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.text)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1)
+                Text(item.rejection.map { "Not sent: \($0)" } ?? (store.isLiveHostConnected ? "Sending…" : "Waiting for connection, will send automatically"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(failed ? palette.destructive : palette.foregroundMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if failed {
+                Button {
+                    store.retryOutboxPrompt(item.id)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(palette.foregroundSubtle)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry sending prompt")
+                .accessibilityIdentifier("retryOutboxPromptButton")
+            }
+
+            Button {
+                store.editOutboxPrompt(item.id)
+                isInputFocused = true
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(palette.foregroundSubtle)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Edit unsent prompt")
+            .accessibilityIdentifier("editOutboxPromptButton")
+
+            Button {
+                store.removeOutboxPrompt(item.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(palette.foregroundSubtle)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Delete unsent prompt")
+            .accessibilityIdentifier("deleteOutboxPromptButton")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("outboxPromptRow")
     }
 
     private var dragGripDots: some View {
@@ -850,7 +936,7 @@ public struct ZCodeComposerView: View {
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Running background agents: \(count)")
+        .accessibilityLabel("Running in background: \(count)")
         .accessibilityIdentifier("composerBackgroundWorksButton")
     }
 

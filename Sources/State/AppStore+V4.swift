@@ -411,6 +411,21 @@ extension AppStore {
         }
     }
 
+    /// Puts the subscribed conversation's live mode and model back after a task-list merge, which carries the
+    /// task index's creation-time mode.
+    func v4ReassertLiveConfig() {
+        guard let conv = v4Sync.conversation, conv.hasSnapshot,
+              let idx = sessions.firstIndex(where: { $0.id == conv.sessionId }) else { return }
+        let live = V4ConversationMapper.liveConfig(conv.state)
+        if let mode = live.mode, sessions[idx].mode != mode { sessions[idx].mode = mode }
+        if let model = live.model, sessions[idx].modelId != model.modelId || sessions[idx].modelProviderId != model.providerId
+            || sessions[idx].reasoningLevel != model.reasoningLevel {
+            sessions[idx].modelProviderId = model.providerId
+            sessions[idx].modelId = model.modelId
+            sessions[idx].reasoningLevel = model.reasoningLevel
+        }
+    }
+
     func v4Publish() {
         guard let conv = v4Sync.conversation, conv.hasSnapshot,
               let idx = sessions.firstIndex(where: { $0.id == conv.sessionId }) else { return }
@@ -450,6 +465,7 @@ extension AppStore {
         session.todos = projection.todos
         Self.applyGoalState(conv.state["goal"] as? [String: Any], to: &session)
         session.subagentRuns = projection.subagentRuns
+        session.backgroundTerminals = projection.backgroundTerminals
         session.queuedPrompts = projection.queue
         session.pendingPermission = projection.permission
         session.pendingQuestion = projection.question
@@ -517,7 +533,8 @@ extension AppStore {
         workspacePath: String,
         cas: Bool = false,
         rowTarget: Bool = false,
-        projectId: String? = nil
+        projectId: String? = nil,
+        commandId: String? = nil
     ) async throws -> [String: Any] {
         let identity = workspaceIdentityByPath[workspacePath]
         var attempt = 0
@@ -525,7 +542,7 @@ extension AppStore {
         var baseRevision = v4Sync.conversation.flatMap { $0.sessionId == sessionId ? $0.revision : nil }
         while true {
             var envelope: [String: Any] = [
-                "commandId": "cmd-\(UUID().uuidString.lowercased())",
+                "commandId": commandId ?? OutboxPrompt.newCommandId(),
                 "clientId": Self.remoteClientId,
                 "sessionId": sessionId ?? NSNull(),
                 "type": type,
@@ -569,7 +586,16 @@ extension AppStore {
         }
     }
 
+    enum PromptDelivery: Equatable {
+        case sent
+        case rejected(String)
+        /// Not delivered for now (offline, timeout, dead bridge); `sessionId` is the host id if a draft got created.
+        case transient(sessionId: String)
+        case unsupported
+    }
+
     /// Production send path over V4; returns false if V4 is unavailable so the caller can use the legacy facade.
+    /// A prompt that cannot reach the host right now is parked in the outbox and sent when the link is back.
     func v4SendPrompt(
         sessionId: String,
         text: String,
@@ -578,14 +604,73 @@ extension AppStore {
         queue: Bool
     ) async -> Bool {
         guard let session = sessions.first(where: { $0.id == sessionId }) else { return false }
-        guard await v4EnsureHandshake() else { return false }
+        var item = OutboxPrompt(
+            id: OutboxPrompt.newCommandId(),
+            sessionId: sessionId,
+            workspacePath: session.workspacePath,
+            text: text,
+            attachments: attachments,
+            quotes: quotes,
+            queue: queue,
+            createdAt: Date(),
+            failedAttempts: 0,
+            rejection: nil
+        )
+        // Prompts behind an unsent one wait their turn so the host receives them in the order they were written.
+        if !isLiveHostConnected || outbox.contains(where: { $0.sessionId == sessionId && $0.rejection == nil }) {
+            parkInOutbox(item)
+            return true
+        }
+        switch await v4DeliverPrompt(item) {
+        case .sent:
+            return true
+        case .unsupported:
+            return false
+        case .rejected(let reason):
+            if let idx = sessions.firstIndex(where: { $0.id == item.sessionId }) {
+                sessions[idx].status = .error
+                sessions[idx].statusNoticeText = "Couldn't send: \(reason)"
+            }
+            v4Sync.optimistic.removeAll()
+            return true
+        case .transient(let targetId):
+            item.sessionId = targetId
+            item.failedAttempts = 1
+            parkInOutbox(item)
+            return true
+        }
+    }
+
+    /// Keeps an undelivered prompt visible as "waiting to send" instead of as a sent turn or an error.
+    func parkInOutbox(_ item: OutboxPrompt) {
+        v4Sync.optimistic.removeAll { $0.message.content == item.text }
+        if let idx = sessions.firstIndex(where: { $0.id == item.sessionId }) {
+            if let last = sessions[idx].messages.last, last.role == "user", last.content == item.text {
+                sessions[idx].messages.removeLast()
+            }
+            if !item.queue, sessions[idx].status == .running || sessions[idx].status == .error {
+                sessions[idx].status = .idle
+            }
+            sessions[idx].statusNoticeText = nil
+        }
+        enqueueOutboxPrompt(item)
+    }
+
+    /// One delivery attempt. `item.id` is the `sendText` command id, stable across retries.
+    func v4DeliverPrompt(_ item: OutboxPrompt) async -> PromptDelivery {
+        guard let session = sessions.first(where: { $0.id == item.sessionId }) else {
+            return .rejected("The task for this prompt is no longer open.")
+        }
+        guard await v4EnsureHandshake() else {
+            return v4Sync.available == false ? .unsupported : .transient(sessionId: item.sessionId)
+        }
         let path = session.workspacePath
         let identity = workspaceIdentityByPath[path]
         let selection = modelSelection(for: session)
-        var targetId = sessionId
+        var targetId = item.sessionId
 
         do {
-            if sessionId.hasPrefix("task-") {
+            if targetId.hasPrefix("task-") {
                 var config: [String: Any] = ["mode": session.mode.wireValue, "planEnabled": session.mode == .plan]
                 if let selection {
                     config["modelSelection"] = selection.jsonObject
@@ -604,25 +689,29 @@ extension AppStore {
                 guard let created = (ack["result"] as? [String: Any])?["sessionId"] as? String, !created.isEmpty else {
                     throw V4CommandError(status: "failed", reasonCode: nil, message: "Host did not return a session id.")
                 }
-                if let sIdx = sessions.firstIndex(where: { $0.id == sessionId }) {
+                let draftId = targetId
+                if let sIdx = sessions.firstIndex(where: { $0.id == draftId }) {
                     sessions[sIdx].id = created
                     if let treeProjectId {
                         sessions[sIdx].treeProjectId = treeProjectId
                         sessions[sIdx].inProjectTree = true
                     }
                 }
-                if activeSessionId == sessionId { activeSessionId = created }
+                if activeSessionId == draftId { activeSessionId = created }
+                retargetOutbox(from: draftId, to: created)
                 targetId = created
                 if let fresh = sessions.first(where: { $0.id == created }) { _ = await v4SubscribeConversation(fresh) }
             }
 
-            let refs = try await v4UploadAttachments(attachments, sessionId: targetId, workspacePath: path)
-            var payload: [String: Any] = ["text": text, "mode": session.mode.wireValue, "planEnabled": session.mode == .plan]
+            let refs = try await v4UploadAttachments(item.attachments, sessionId: targetId, workspacePath: path)
+            // Mode changes go out as `switchCollaborationMode` when picked; the host applies a `mode` sent with a
+            // prompt as a mode switch, so echoing a stale local copy here would undo a change made elsewhere.
+            var payload: [String: Any] = ["text": item.text]
             if !refs.isEmpty { payload["attachments"] = refs }
             if let selection { payload["modelSelection"] = selection.jsonObject }
-            if queue { payload["requestedDelivery"] = "queue" }
-            if !quotes.isEmpty {
-                payload["conversationQuotes"] = quotes.map { quote -> [String: Any] in
+            if item.queue { payload["requestedDelivery"] = "queue" }
+            if !item.quotes.isEmpty {
+                payload["conversationQuotes"] = item.quotes.map { quote -> [String: Any] in
                     var q: [String: Any] = ["text": quote.text]
                     if let path = quote.path { q["path"] = path }
                     if let sender = quote.senderName { q["senderName"] = sender }
@@ -634,18 +723,14 @@ extension AppStore {
                ((conv.state["inputRouting"] as? [String: Any])?["mode"] as? String) == "choice" {
                 payload["heldQueueDisposition"] = "keepQueueAndSend"
             }
-            try await v4Command("sendText", payload: payload, sessionId: targetId, workspacePath: path)
+            try await v4Command("sendText", payload: payload, sessionId: targetId, workspacePath: path, commandId: item.id)
             if v4Sync.conversation?.sessionId != targetId, let fresh = sessions.first(where: { $0.id == targetId }) {
                 _ = await v4SubscribeConversation(fresh)
             }
-            return true
+            return .sent
         } catch {
-            if let idx = sessions.firstIndex(where: { $0.id == targetId }) {
-                sessions[idx].status = .error
-                sessions[idx].statusNoticeText = "Couldn't send: \(error.localizedDescription)"
-            }
-            v4Sync.optimistic.removeAll()
-            return true
+            if Self.isTransientSendError(error) { return .transient(sessionId: targetId) }
+            return .rejected(error.localizedDescription)
         }
     }
 
@@ -1129,7 +1214,19 @@ extension AppStore {
     /// Stops a running subagent or background job (`cancelBackgroundWork {workId}`) on the active session.
     public func cancelBackgroundWork(workId: String) {
         guard let session = activeSession else { return }
-        v4Fire("cancelBackgroundWork", payload: ["workId": workId], session: session, cas: false, failure: "Couldn't stop the subagent")
+        v4Fire("cancelBackgroundWork", payload: ["workId": workId], session: session, cas: false, failure: "Couldn't stop the background work")
+    }
+
+    /// Output of a background shell command (`backgroundBashOutputV4`); the desktop re-reads it every second while
+    /// the command is running. Nil when the host has no output for it (`unavailable` / `unsupported` / `read_failed`).
+    func backgroundTerminalOutput(sessionId: String, workId: String) async -> BackgroundTerminalOutput? {
+        guard let session = sessions.first(where: { $0.id == sessionId }) else { return nil }
+        var arg = v4WorkspaceArg(session.workspacePath, workspaceIdentityByPath[session.workspacePath])
+        arg["sessionId"] = sessionId
+        arg["workId"] = workId
+        guard let value = try? await rpcClient.call(channel: "zcode-agent", method: "backgroundBashOutputV4", args: [.fromJSONObject(arg)], timeoutSec: 15),
+              let dict = value.decodeJSONDictionary() else { return nil }
+        return BackgroundTerminalOutput(json: dict)
     }
 
     // MARK: - Sessions index

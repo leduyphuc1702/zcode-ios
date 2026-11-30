@@ -98,8 +98,12 @@ final class LiveSyncState {
     var resumeCheckTask: Task<Void, Never>?
     var peerResyncTask: Task<Void, Never>?
     var backgroundedAt: Date?
+    /// Seconds the app was just away; consumed by the next resume check.
+    var resumeAwaySeconds: TimeInterval = 0
+    var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     var rebootstrapTask: Task<Void, Never>?
     var bridgeRecoveryTask: Task<Void, Never>?
+    var outboxDrainTask: Task<Void, Never>?
     let controller = ControllerTaskIndexState()
 
     func reset() {
@@ -450,6 +454,7 @@ extension AppStore {
         let mergedIds = Set(merged.map(\.id))
         merged.append(contentsOf: sessions.filter { $0.id.hasPrefix("task-") && !mergedIds.contains($0.id) })
         sessions = merged
+        v4ReassertLiveConfig()
 
         if let preferredActiveTaskId, merged.contains(where: { $0.id == preferredActiveTaskId }) {
             activeSessionId = preferredActiveTaskId
@@ -559,6 +564,7 @@ extension AppStore {
             group.addTask { @MainActor in await self.subscribeSessionsIndexes() }
             group.addTask { @MainActor in await self.subscribeControllerTaskIndex() }
         }
+        scheduleOutboxDrain(after: 0.5)
     }
 
     /// Live status badges for every session; over the relay only the bridged workspace is reachable.
@@ -680,6 +686,7 @@ extension AppStore {
                 merged.append(task)
             }
             self.sessions = merged
+            self.v4ReassertLiveConfig()
         }
     }
 
@@ -702,7 +709,7 @@ extension AppStore {
         if let idx = sessions.firstIndex(where: { $0.id == summary.id }) {
             sessions[idx].title = fresh.title
             sessions[idx].updatedAt = fresh.updatedAt
-            sessions[idx].mode = fresh.mode
+            if !v4Owns(summary.id) { sessions[idx].mode = fresh.mode }
             if !fresh.modelId.isEmpty {
                 sessions[idx].modelId = fresh.modelId
                 sessions[idx].modelProviderId = fresh.modelProviderId
@@ -1249,16 +1256,43 @@ extension AppStore {
         case .active:
             let wasBackground = !liveSync.isForeground
             liveSync.isForeground = true
+            endBackgroundKeepAlive()
             if wasBackground {
+                liveSync.resumeAwaySeconds = liveSync.backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+                liveSync.backgroundedAt = nil
                 verifyLiveConnection()
                 scheduleHostSettingsRefresh()
             }
         case .background:
             liveSync.isForeground = false
             liveSync.backgroundedAt = Date()
+            beginBackgroundKeepAlive()
         default:
             break
         }
+    }
+
+    /// Desktop drops a relay bridge whose frames stay unacknowledged for 45 s (`replayBufferGraceMs`). Asking iOS for
+    /// background time keeps the socket acking through short app switches so the bridge survives them.
+    private func beginBackgroundKeepAlive() {
+        guard liveSync.backgroundTaskId == .invalid, isLiveHostConnected else { return }
+        liveSync.backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "zcode-live-sync") { [weak self] in
+            Task { @MainActor in self?.endBackgroundKeepAlive() }
+        }
+    }
+
+    private func endBackgroundKeepAlive() {
+        guard liveSync.backgroundTaskId != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(liveSync.backgroundTaskId)
+        liveSync.backgroundTaskId = .invalid
+    }
+
+    /// Longer than this suspended and Desktop has likely torn down the bridge (45 s ack grace) without the phone
+    /// hearing about it; resuming then reopens the bridge instead of talking to a dead one.
+    static let staleBridgeAfterBackgroundSeconds: TimeInterval = 30
+
+    static func resumeNeedsFreshBridge(isRelay: Bool, awaySeconds: TimeInterval) -> Bool {
+        isRelay && awaySeconds > staleBridgeAfterBackgroundSeconds
     }
 
     public func startNetworkMonitorIfNeeded() {
@@ -1310,9 +1344,21 @@ extension AppStore {
 
     private func resyncAfterResume() async {
         guard isLiveHostConnected else { return }
-        if await rpcClient.isRelay, await rpcClient.currentBridge() == nil {
+        let awaySeconds = liveSync.resumeAwaySeconds
+        liveSync.resumeAwaySeconds = 0
+        let isRelay = await rpcClient.isRelay
+        if isRelay, await rpcClient.currentBridge() == nil {
             rebootstrapRelay(reason: "resume-without-bridge")
             return
+        }
+        if Self.resumeNeedsFreshBridge(isRelay: isRelay, awaySeconds: awaySeconds) {
+            // The reopened bridge fires the bridge-change handler, which resubscribes everything from the cached base.
+            recoverDegradedBridge(reason: "resume-after-background")
+            if let recovery = liveSync.bridgeRecoveryTask {
+                await recovery.value
+                await loadAllWorkspaceTasks(preferredActiveTaskId: nil)
+                return
+            }
         }
         await loadAllWorkspaceTasks(preferredActiveTaskId: nil)
         if liveSync.activeTaskSubId == nil || liveSync.workspaceSubs.count < projects.count {
@@ -1330,6 +1376,7 @@ extension AppStore {
                 workspaceIdentity: workspaceIdentityByPath[session.workspacePath]
             )
         }
+        scheduleOutboxDrain(after: 0.5)
     }
 
     private func setLiveNotice(_ text: String) {
@@ -1352,7 +1399,7 @@ extension AppStore {
             if let traceId = meta["traceId"] as? String, !traceId.isEmpty {
                 sessions[sIdx].traceId = traceId
             }
-            if let mode = meta["mode"] as? String {
+            if let mode = meta["mode"] as? String, !v4Owns(taskId) {
                 sessions[sIdx].mode = AgentExecutionMode(wire: mode)
             }
             if let selection = LiveModelSelection(pickerValue: meta["model"] as? String) {

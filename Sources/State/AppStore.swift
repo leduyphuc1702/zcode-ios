@@ -205,6 +205,8 @@ public final class AppStore {
     public var composerAttachments: [ComposerAttachment] = []
     /// Quoted excerpts sent with the next prompt as host `conversationQuotes` (max 8, 16k chars total).
     public var composerQuotes: [ConversationQuote] = []
+    /// Prompts written while the host was unreachable; persisted so they survive the app being closed.
+    public var outbox: [OutboxPrompt] = [] { didSet { if !isUITestSeededMode { OutboxStore.save(outbox) } } }
 
     public func addComposerQuote(_ quote: ConversationQuote) {
         let text = quote.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -296,6 +298,7 @@ public final class AppStore {
             // 100% Clean Production Mode: ZERO demo screens, ZERO fake tasks/files/connections
             self.connections = Self.loadSavedConnectionsFromDisk(key: connectionsKey)
             self.activeConnectionId = ""
+            self.outbox = OutboxStore.load()
             self.projects = []
             self.activeProjectId = ""
             self.expandedProjectIds = []
@@ -1042,6 +1045,14 @@ public final class AppStore {
             activeStreamTask?.cancel()
             activeStreamTask = Task { @MainActor in
                 guard let conn = activeConnection, conn.state == .connected else {
+                    if activeConnection != nil, v4Sync.available != false, !sessionId.hasPrefix("task-") || !session.workspacePath.isEmpty {
+                        parkInOutbox(OutboxPrompt(
+                            id: OutboxPrompt.newCommandId(), sessionId: sessionId, workspacePath: session.workspacePath,
+                            text: promptText, attachments: outgoingAttachments, quotes: outgoingQuotes, queue: false,
+                            createdAt: Date(), failedAttempts: 0, rejection: nil
+                        ))
+                        return
+                    }
                     if let idx = sessions.firstIndex(where: { $0.id == sessionId }) {
                         sessions[idx].status = .error
                         sessions[idx].statusNoticeText = "Remote workstation is disconnected. Reconnect to send prompts to your ZCode computer."
@@ -1376,7 +1387,7 @@ public final class AppStore {
     }
 
     public var runningBackgroundWorkCount: Int {
-        currentSubagentRuns.filter(\.isRunning).count
+        currentSubagentRuns.filter(\.isRunning).count + (activeSession?.backgroundTerminals.count ?? 0)
     }
 
     /// Opens a running subagent's transcript; with no id, the first running subagent.
@@ -2142,6 +2153,7 @@ public final class AppStore {
         }
         self.isBulkSyncingWorkspaces = false
         self.sessions = nextSessions
+        self.v4ReassertLiveConfig()
         if isResync, nextSessions.contains(where: { $0.id == previousActiveSessionId }) {
             preferredActiveTaskId = previousActiveSessionId
             self.activeSessionId = previousActiveSessionId

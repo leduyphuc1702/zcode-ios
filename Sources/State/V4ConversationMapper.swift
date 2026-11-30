@@ -25,6 +25,7 @@ struct V4SessionProjection {
     var foregroundExecutionId: String?
     /// Running subagents (`snapshot.subagents.running` merged with `backgroundWorks`).
     var subagentRuns: [SubagentSessionRun] = []
+    var backgroundTerminals: [BackgroundTerminalWork] = []
 }
 
 @MainActor
@@ -40,6 +41,22 @@ enum V4ConversationMapper {
     ]
     private static let breakdownOrder = ["messages", "system_prompt", "meta_user_context", "skills", "tool_prompt", "system_tool_schemas", "mcp_tool_schemas"]
 
+    /// Collaboration mode and model from the conversation's `config` (desktop `qe.config`); the host's live
+    /// values, unlike the task index, which keeps the mode the task was created with.
+    static func liveConfig(_ state: [String: Any]) -> (mode: AgentExecutionMode?, model: LiveModelSelection?) {
+        guard let config = state["config"] as? [String: Any] else { return (nil, nil) }
+        var mode = (config["mode"] as? String).map { AgentExecutionMode(wire: $0) }
+        if mode != nil, (config["planEnabled"] as? Bool) == true { mode = .plan }
+        var model = LiveModelSelection(json: config["modelSelection"] as? [String: Any])
+        if model == nil, let provider = config["provider"] as? String, let name = config["model"] as? String,
+           !provider.isEmpty, !name.isEmpty {
+            model = LiveModelSelection(providerId: provider, modelId: name, reasoningLevel: config["thought"] as? String)
+        } else if model?.reasoningLevel == nil, let thought = config["thought"] as? String {
+            model?.reasoningLevel = thought
+        }
+        return (mode, model)
+    }
+
     static func project(_ conv: V4ConversationState, elicitationIndex: (String) -> Int) -> V4SessionProjection {
         var out = V4SessionProjection()
         let state = conv.state
@@ -48,16 +65,7 @@ enum V4ConversationMapper {
            let title = (meta["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             out.title = title
         }
-        if let config = state["config"] as? [String: Any] {
-            if let mode = config["mode"] as? String { out.mode = AgentExecutionMode(wire: mode) }
-            out.model = LiveModelSelection(json: config["modelSelection"] as? [String: Any])
-            if out.model == nil, let provider = config["provider"] as? String, let model = config["model"] as? String,
-               !provider.isEmpty, !model.isEmpty {
-                out.model = LiveModelSelection(providerId: provider, modelId: model, reasoningLevel: config["thought"] as? String)
-            } else if out.model?.reasoningLevel == nil, let thought = config["thought"] as? String {
-                out.model?.reasoningLevel = thought
-            }
-        }
+        (out.mode, out.model) = liveConfig(state)
         out.contextUsage = contextUsage(state["usage"] as? [String: Any])
         out.todos = todos(state["plan"] as? [String: Any])
         out.queue = queue(state["queue"] as? [String: Any])
@@ -88,6 +96,7 @@ enum V4ConversationMapper {
             out.userAttachmentRefs["r\(rowId)"] = (row["attachments"] as? [[String: Any]]) ?? []
         }
         out.subagentRuns = runningSubagents(state)
+        out.backgroundTerminals = runningTerminals(state)
         return out
     }
 
@@ -125,6 +134,25 @@ enum V4ConversationMapper {
             ))
         }
         return runs
+    }
+
+    /// Status-panel "Terminals" (`O2t` → `runningBashWorks`), oldest first like the desktop list.
+    static func runningTerminals(_ state: [String: Any]) -> [BackgroundTerminalWork] {
+        ((state["backgroundWorks"] as? [[String: Any]]) ?? [])
+            .filter { ($0["kind"] as? String) == "bash" && ($0["status"] as? String) == "running" }
+            .compactMap { work -> BackgroundTerminalWork? in
+                guard let workId = work["workId"] as? String, !workId.isEmpty else { return nil }
+                let started = ZCodeV4.double(work["startedAt"]).map { Date(timeIntervalSince1970: $0 > 9_999_999_999 ? $0 / 1000 : $0) }
+                let title = (work["title"] as? String) ?? ""
+                return BackgroundTerminalWork(
+                    id: workId,
+                    title: title.isEmpty ? "Background command" : title,
+                    status: "running",
+                    startedAt: started,
+                    cancellable: (work["cancellable"] as? Bool) != false
+                )
+            }
+            .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
     }
 
     private static func subagentRun(childSessionId: String, title: String, type: String, status: String,
