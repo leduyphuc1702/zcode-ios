@@ -101,7 +101,7 @@ extension AppStore {
         var deferredSessions = Set<String>()
         while let item = outbox.sorted(by: { $0.createdAt < $1.createdAt })
             .first(where: { $0.rejection == nil && !deferredSessions.contains($0.sessionId) }) {
-            guard !Task.isCancelled, isLiveHostConnected, liveSync.isForeground else { return }
+            guard !Task.isCancelled, isLiveHostConnected, canSyncLive else { return }
             guard let session = sessions.first(where: { $0.id == item.sessionId }) else {
                 markOutboxRejected(item.id, reason: "The task for this prompt is no longer open.")
                 continue

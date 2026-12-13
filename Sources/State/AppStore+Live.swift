@@ -1190,7 +1190,7 @@ extension AppStore {
                       self.liveSync.kickedConnectionId != connectionId,
                       let state = self.connections.first(where: { $0.id == connectionId })?.state,
                       state != .connected,
-                      self.liveSync.isForeground, self.liveSync.networkSatisfied else { return }
+                      self.canSyncLive, self.liveSync.networkSatisfied else { return }
                 let attempt = self.liveSync.reconnectAttempts
                 self.liveSync.reconnectAttempts += 1
                 if attempt > 0 || !immediate {
@@ -1198,7 +1198,7 @@ extension AppStore {
                     try? await Task.sleep(nanoseconds: UInt64(base * Double.random(in: 0.8...1.2) * 1_000_000_000))
                 }
                 guard !Task.isCancelled, self.activeConnectionId == connectionId,
-                      self.liveSync.isForeground, self.liveSync.networkSatisfied else { return }
+                      self.canSyncLive, self.liveSync.networkSatisfied else { return }
                 await self.connectToWorkstation(connectionId, silent: true)
                 if self.connections.first(where: { $0.id == connectionId })?.state == .connected {
                     self.liveSync.reconnectAttempts = 0
@@ -1257,6 +1257,7 @@ extension AppStore {
             let wasBackground = !liveSync.isForeground
             liveSync.isForeground = true
             endBackgroundKeepAlive()
+            endBackgroundStreaming()
             if wasBackground {
                 liveSync.resumeAwaySeconds = liveSync.backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
                 liveSync.backgroundedAt = nil
@@ -1265,11 +1266,16 @@ extension AppStore {
             }
         case .background:
             liveSync.isForeground = false
-            liveSync.backgroundedAt = Date()
-            beginBackgroundKeepAlive()
+            if !beginBackgroundStreaming() { handOffToSuspension() }
         default:
             break
         }
+    }
+
+    /// The app is about to be suspended: from here the resume check measures how stale the bridge may be.
+    func handOffToSuspension() {
+        liveSync.backgroundedAt = Date()
+        beginBackgroundKeepAlive()
     }
 
     /// Desktop drops a relay bridge whose frames stay unacknowledged for 45 s (`replayBufferGraceMs`). Asking iOS for

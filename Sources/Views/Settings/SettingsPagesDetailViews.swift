@@ -331,7 +331,43 @@ struct SettingsPagesDetailViews: View {
                 }
             }
 
-            // Haptics (client-local; notification scheduling is not implemented in this client)
+            ZCodeSettingsCard(title: "Notifications") {
+                notificationRow("Notifications", "Alert when a task finishes, fails or needs you (synced with your computer)", $store.notificationsEnabled)
+                    .accessibilityIdentifier("settingsNotificationsToggle")
+                Group {
+                    Divider().overlay(palette.border)
+                    notificationRow("Task completed", "When a reply finishes", $store.notifyCompletions)
+                    Divider().overlay(palette.border)
+                    notificationRow("Task error occurred", "When a run stops with an error", $store.notifyFailures)
+                    Divider().overlay(palette.border)
+                    notificationRow("Approvals & plans", "Permission requests and plans awaiting approval", $store.notifyApprovals)
+                    Divider().overlay(palette.border)
+                    notificationRow("Questions", "When the agent needs your response", $store.notifyQuestions)
+                    Divider().overlay(palette.border)
+                    notificationRow("Sound", "Play the notification sound", $store.notificationSoundEnabled)
+                }
+                .disabled(!store.notificationsEnabled)
+                .opacity(store.notificationsEnabled ? 1 : 0.5)
+            }
+
+            ZCodeSettingsCard(title: "Background Streaming") {
+                ZCodeSettingsRow(title: "Keep streaming in background", subtitle: "Stay connected after you leave the app so replies and alerts arrive live. Uses more battery.") {
+                    Picker("", selection: $store.backgroundStreamingMode) {
+                        ForEach(BackgroundStreamingMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .tint(palette.accentBlue)
+                    .accessibilityIdentifier("settingsBackgroundStreamingPicker")
+                }
+                Divider().overlay(palette.border)
+                notificationRow("Live status notification", "Show running tasks and the reply being written on the Lock Screen", $store.liveStatusNotificationEnabled)
+                    .disabled(store.backgroundStreamingMode == .off || !store.notificationsEnabled)
+                    .opacity(store.backgroundStreamingMode == .off || !store.notificationsEnabled ? 0.5 : 1)
+            }
+
             ZCodeSettingsCard(title: "Haptics") {
                 ZCodeSettingsRow(title: "Tactile haptic feedback", subtitle: "Subtle haptics on tool approvals, checkpoints, and mode switches.") {
                     Toggle("", isOn: $store.hapticsEnabled)
@@ -960,6 +996,14 @@ struct SettingsPagesDetailViews: View {
                     }
                 }
             }
+        }
+    }
+
+    private func notificationRow(_ title: String, _ subtitle: String, _ isOn: Binding<Bool>) -> some View {
+        ZCodeSettingsRow(title: title, subtitle: subtitle) {
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .tint(palette.accentBlue)
         }
     }
 

@@ -50,6 +50,10 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>ZCode lets you import QR screenshots and attach design mockups directly to agent tasks.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

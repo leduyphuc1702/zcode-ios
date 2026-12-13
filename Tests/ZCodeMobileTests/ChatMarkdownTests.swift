@@ -1,5 +1,5 @@
 import XCTest
-@testable import ZCodeMobile
+@testable import ZCode
 
 final class ChatMarkdownTests: XCTestCase {
     func testTableWithAlignmentEscapesAndShortRows() {

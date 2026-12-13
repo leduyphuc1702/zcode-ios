@@ -62,12 +62,21 @@ public final class AppStore {
     public var taskAutoArchiveOlderThanDays: Int = 14 { didSet { persistPreferences() } } // 3 | 7 | 14 | 30
 
     // MARK: - Notifications & Enterprise Security Settings
-    public var notificationsEnabled: Bool = true { didSet { persistPreferences() } }
+    public var notificationsEnabled: Bool = true {
+        didSet {
+            persistPreferences()
+            if notificationsEnabled, !oldValue { requestNotificationAuthorization() }
+        }
+    }
     public var notificationSoundEnabled: Bool = true { didSet { persistPreferences() } }
     public var notifyApprovals: Bool = true { didSet { persistPreferences() } }
     public var notifyQuestions: Bool = true { didSet { persistPreferences() } }
     public var notifyCompletions: Bool = true { didSet { persistPreferences() } }
     public var notifyFailures: Bool = true { didSet { persistPreferences() } }
+    /// Keep streaming from the computer after the app leaves the screen (silent audio keep-alive).
+    public var backgroundStreamingMode: BackgroundStreamingMode = .whileRunning { didSet { persistPreferences() } }
+    /// While streaming in the background, mirror running tasks in one silently updated notification.
+    public var liveStatusNotificationEnabled: Bool = true { didSet { persistPreferences() } }
 
     public var appLockEnabled: Bool = false { didSet { persistPreferences() } }
     public var biometricUnlockEnabled: Bool = true { didSet { persistPreferences() } }
@@ -237,6 +246,7 @@ public final class AppStore {
     @ObservationIgnored let liveSync = LiveSyncState()
     @ObservationIgnored let v4Sync = V4SyncState()
     @ObservationIgnored let hostSettings = HostSettingsSyncState()
+    @ObservationIgnored let taskAlerts = TaskAlertsState()
 
     private let prefsKey = "zcode_mobile_enterprise_prefs_v2"
     private let connectionsKey = "zcode_saved_connections_v2"
@@ -345,6 +355,7 @@ public final class AppStore {
         if appLockEnabled {
             isLocked = true
         }
+        if !shouldSeed { installNotificationDelegate() }
         #if DEBUG
         if !shouldSeed { runLoadBenchIfRequested() }
         #endif
@@ -2710,6 +2721,9 @@ public final class AppStore {
         var cuaHelperEnabled: Bool
         var zaiRegion: ZaiAuthRegion?
         var didSkipAccountStep: Bool?
+        var notificationSoundEnabled: Bool?
+        var backgroundStreamingMode: BackgroundStreamingMode?
+        var liveStatusNotificationEnabled: Bool?
     }
 
     private func persistPreferences() {
@@ -2740,7 +2754,10 @@ public final class AppStore {
             fileSearchIgnorePatterns: fileSearchIgnorePatterns,
             cuaHelperEnabled: cuaHelperEnabled,
             zaiRegion: zaiRegion,
-            didSkipAccountStep: didSkipAccountStep
+            didSkipAccountStep: didSkipAccountStep,
+            notificationSoundEnabled: notificationSoundEnabled,
+            backgroundStreamingMode: backgroundStreamingMode,
+            liveStatusNotificationEnabled: liveStatusNotificationEnabled
         )
         if let data = try? JSONEncoder().encode(snap) {
             UserDefaults.standard.set(data, forKey: prefsKey)
@@ -2778,5 +2795,8 @@ public final class AppStore {
         cuaHelperEnabled = snap.cuaHelperEnabled
         if let reg = snap.zaiRegion { zaiRegion = reg }
         if let skip = snap.didSkipAccountStep { didSkipAccountStep = skip }
+        if let sound = snap.notificationSoundEnabled { notificationSoundEnabled = sound }
+        if let mode = snap.backgroundStreamingMode { backgroundStreamingMode = mode }
+        if let live = snap.liveStatusNotificationEnabled { liveStatusNotificationEnabled = live }
     }
 }

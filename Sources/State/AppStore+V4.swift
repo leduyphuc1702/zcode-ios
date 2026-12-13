@@ -1326,6 +1326,7 @@ extension AppStore {
                                to: &session)
             if session != sessions[idx] { sessions[idx] = session }
         }
+        observeTaskActivity()
         if unknown {
             scheduleWorkspaceRefresh(projectId: target.projectId, workspacePath: target.path, workspaceIdentity: target.identity)
         }

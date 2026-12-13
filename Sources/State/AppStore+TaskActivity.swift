@@ -209,7 +209,10 @@ extension AppStore {
                 changed = true
             }
         }
-        if changed { sessions = next }
+        if changed {
+            sessions = next
+            observeTaskActivity()
+        }
     }
 
     /// `zV`: at most two units of d/h/m/s, seconds rounded and at least 1s ("Working for 2m 5s").
