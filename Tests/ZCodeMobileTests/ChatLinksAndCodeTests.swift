@@ -44,11 +44,11 @@ final class ChatFileLinkTests: XCTestCase {
     }
 
     func testStandaloneImageLines() {
-        XCTAssertEqual(ChatTurnCardView.markdownImage("![Chart](/Users/me/chart.png)")?.source, "/Users/me/chart.png")
-        XCTAssertEqual(ChatTurnCardView.markdownImage("![](<shots/a b.png> )")?.source, "shots/a b.png")
-        XCTAssertEqual(ChatTurnCardView.markdownImage("![x](https://e.com/a.png \"title\")")?.source, "https://e.com/a.png")
-        XCTAssertNil(ChatTurnCardView.markdownImage("see ![x](a.png)"))
-        XCTAssertNil(ChatTurnCardView.markdownImage("[link](a.png)"))
+        XCTAssertEqual(ChatMarkdown.imageLine("![Chart](/Users/me/chart.png)")?.source, "/Users/me/chart.png")
+        XCTAssertEqual(ChatMarkdown.imageLine("![](<shots/a b.png> )")?.source, "shots/a b.png")
+        XCTAssertEqual(ChatMarkdown.imageLine("![x](https://e.com/a.png \"title\")")?.source, "https://e.com/a.png")
+        XCTAssertNil(ChatMarkdown.imageLine("see ![x](a.png)"))
+        XCTAssertNil(ChatMarkdown.imageLine("[link](a.png)"))
     }
 }
 

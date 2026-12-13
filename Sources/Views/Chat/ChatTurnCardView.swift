@@ -10,33 +10,20 @@ public struct ChatTurnCardView: View {
     var actionBar: TurnActionBar? = nil
     @Environment(\.zcodePalette) private var palette
     @State private var isThoughtExpanded: Bool = false
-    @State private var showEditMessageSheet: Bool = false
-    @State private var editDraft: String = ""
+    /// Carries the text into the sheet: `.sheet(isPresented:)` captured a stale (empty) draft on first open.
+    @State private var editRequest: EditRequest?
 
-    private enum MarkdownBlock: Identifiable {
-        case paragraph(String)
-        case blockquote(String)
-        case bulletList([String])
-        case codeBlock(String)
-        case images([(alt: String, source: String)])
-
-        var id: String {
-            switch self {
-            case .paragraph(let s): return "p-\(s.hashValue)"
-            case .blockquote(let s): return "q-\(s.hashValue)"
-            case .bulletList(let items): return "ul-\(items.joined().hashValue)"
-            case .codeBlock(let c): return "code-\(c.hashValue)"
-            case .images(let items): return "img-\(items.map(\.source).joined().hashValue)"
-            }
-        }
+    private struct EditRequest: Identifiable {
+        let id = UUID()
+        let text: String
     }
 
     public var body: some View {
         Group {
             if message.role == "user" {
                 userTurnBubble
-                    .sheet(isPresented: $showEditMessageSheet) {
-                        EditUserMessageSheet(store: store, message: message, initialText: editDraft)
+                    .sheet(item: $editRequest) { request in
+                        EditUserMessageSheet(store: store, message: message, initialText: request.text)
                             .environment(\.zcodePalette, palette)
                     }
             } else {
@@ -65,8 +52,7 @@ public struct ChatTurnCardView: View {
     }
 
     private func beginEditingMessage() {
-        editDraft = message.content
-        showEditMessageSheet = true
+        editRequest = EditRequest(text: message.content)
     }
 
     /// Local files open by path; host attachments are read through `conversationAttachmentReadV4` into a preview tab.
@@ -264,10 +250,10 @@ public struct ChatTurnCardView: View {
         palette.isDark ? UIColor(red: 0.175, green: 0.175, blue: 0.175, alpha: 1) : UIColor(red: 0.91, green: 0.91, blue: 0.92, alpha: 1)
     }
 
-    private func selectableMarkdown(_ text: String, size: CGFloat, color: Color, lineSpacing: CGFloat) -> some View {
+    private func selectableMarkdown(_ text: String, size: CGFloat, weight: UIFont.Weight = .regular, color: Color, lineSpacing: CGFloat) -> some View {
         SelectableMessageText(
             markdown: text,
-            font: .systemFont(ofSize: size),
+            font: .systemFont(ofSize: size, weight: weight),
             color: UIColor(color),
             lineSpacing: lineSpacing,
             codeBackground: codeSpanBackground,
@@ -344,79 +330,8 @@ public struct ChatTurnCardView: View {
                 )
             }
 
-            // Structured Markdown Blocks (Blockquotes, Bullet Lists, Code Blocks, Paragraphs)
             if hasQuotableContent {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(parseMarkdownBlocks(message.content).enumerated()), id: \.offset) { _, block in
-                        switch block {
-                        case .blockquote(let quoteText):
-                            HStack(alignment: .top, spacing: 12) {
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(palette.borderStrong)
-                                    .frame(width: 3)
-                                selectableMarkdown(quoteText, size: 15, color: palette.foregroundSubtle, lineSpacing: 4)
-                            }
-                            .padding(.vertical, 2)
-
-                        case .bulletList(let items):
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                                    HStack(alignment: .top, spacing: 11) {
-                                        Circle()
-                                            .fill(palette.foregroundMuted)
-                                            .frame(width: 5, height: 5)
-                                            .padding(.top, 8)
-                                        selectableMarkdown(item, size: 15.5, color: palette.foreground, lineSpacing: 4)
-                                    }
-                                }
-                            }
-
-                        case .codeBlock(let code):
-                            VStack(alignment: .leading, spacing: 0) {
-                                HStack {
-                                    Text("code")
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(palette.foregroundMuted)
-                                    Spacer()
-                                    Button {
-                                        UIPasteboard.general.string = code
-                                        store.showToast("Copied code block")
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(palette.foregroundSubtle)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(palette.header)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    Text(code)
-                                        .font(.system(size: 13, design: .monospaced))
-                                        .foregroundStyle(palette.foreground)
-                                        .textSelection(.enabled)
-                                        .padding(12)
-                                }
-                            }
-                            .background(palette.panel, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 1))
-
-                        case .paragraph(let paragraphText):
-                            selectableMarkdown(paragraphText, size: 15.5, color: palette.foreground, lineSpacing: 4.5)
-
-                        case .images(let items):
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                                        ChatMarkdownImage(store: store, alt: item.alt, source: item.source, path: resolveMessageFile(item.source)?.path)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                markdownBlocks(ChatMarkdown.blocks(message.content), color: palette.foreground, spacing: 12)
             }
 
             if let bar = actionBar {
@@ -474,101 +389,255 @@ public struct ChatTurnCardView: View {
         .accessibilityIdentifier("\(id)_\(message.id)")
     }
 
-    // MARK: - Native Markdown Block Parser
+    // MARK: - Markdown Blocks
 
-    private func parseMarkdownBlocks(_ raw: String) -> [MarkdownBlock] {
-        var blocks: [MarkdownBlock] = []
-        let lines = raw.components(separatedBy: "\n")
-        var idx = 0
-
-        while idx < lines.count {
-            let line = lines[idx]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.isEmpty {
-                idx += 1
-                continue
-            }
-
-            if trimmed.hasPrefix("```") {
-                var codeLines: [String] = []
-                idx += 1
-                while idx < lines.count && !lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    codeLines.append(lines[idx])
-                    idx += 1
+    /// Recursive (lists and quotes nest), so the builder is type-erased.
+    private func markdownBlocks(_ blocks: [ChatMarkdownBlock], color: Color, spacing: CGFloat, depth: Int = 0) -> AnyView {
+        AnyView(
+            VStack(alignment: .leading, spacing: spacing) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    markdownBlock(block, color: color, depth: depth)
                 }
-                if idx < lines.count { idx += 1 }
-                blocks.append(.codeBlock(codeLines.joined(separator: "\n")))
-                continue
             }
-
-            if Self.markdownImage(trimmed) != nil {
-                var items: [(alt: String, source: String)] = []
-                while idx < lines.count {
-                    let t = lines[idx].trimmingCharacters(in: .whitespaces)
-                    if t.isEmpty { idx += 1; continue }
-                    guard let image = Self.markdownImage(t) else { break }
-                    items.append(image)
-                    idx += 1
-                }
-                blocks.append(.images(items))
-                continue
-            }
-
-            if trimmed.hasPrefix(">") {
-                var quoteLines: [String] = []
-                while idx < lines.count && lines[idx].trimmingCharacters(in: .whitespaces).hasPrefix(">") {
-                    var q = lines[idx].trimmingCharacters(in: .whitespaces)
-                    q.removeFirst()
-                    quoteLines.append(q.trimmingCharacters(in: .whitespaces))
-                    idx += 1
-                }
-                blocks.append(.blockquote(quoteLines.joined(separator: "\n")))
-                continue
-            }
-
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                var items: [String] = []
-                while idx < lines.count {
-                    let t = lines[idx].trimmingCharacters(in: .whitespaces)
-                    if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("• ") {
-                        items.append(String(t.dropFirst(2)))
-                        idx += 1
-                    } else {
-                        break
-                    }
-                }
-                blocks.append(.bulletList(items))
-                continue
-            }
-
-            var paraLines: [String] = []
-            while idx < lines.count {
-                let t = lines[idx].trimmingCharacters(in: .whitespaces)
-                if t.isEmpty || t.hasPrefix(">") || t.hasPrefix("```") || t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("• ") || Self.markdownImage(t) != nil {
-                    break
-                }
-                paraLines.append(lines[idx])
-                idx += 1
-            }
-            if !paraLines.isEmpty {
-                blocks.append(.paragraph(paraLines.joined(separator: "\n")))
-            }
-        }
-        return blocks
+        )
     }
 
-    /// A line holding only `![alt](source)` renders as an image, like the desktop's standalone image paragraphs.
-    static func markdownImage(_ line: String) -> (alt: String, source: String)? {
-        guard line.hasPrefix("!["), line.hasSuffix(")"), let close = line.range(of: "](") else { return nil }
-        let alt = String(line[line.index(line.startIndex, offsetBy: 2)..<close.lowerBound])
-        var source = String(line[close.upperBound..<line.index(before: line.endIndex)]).trimmingCharacters(in: .whitespaces)
-        if let titleStart = source.range(of: " \"", options: .backwards), source.hasSuffix("\"") {
-            source = String(source[..<titleStart.lowerBound])
+    @ViewBuilder
+    private func markdownBlock(_ block: ChatMarkdownBlock, color: Color, depth: Int) -> some View {
+        switch block {
+        case .heading(let level, let text):
+            selectableMarkdown(text, size: Self.headingSize(level), weight: .semibold, color: palette.foreground, lineSpacing: 3)
+                .padding(.top, level <= 2 ? 6 : 2)
+                .accessibilityIdentifier("chatMarkdownHeading")
+
+        case .paragraph(let text):
+            selectableMarkdown(text, size: 15.5, color: color, lineSpacing: 4.5)
+
+        case .blockquote(let inner):
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(palette.borderStrong)
+                    .frame(width: 3)
+                markdownBlocks(inner, color: palette.foregroundSubtle, spacing: 8, depth: depth)
+            }
+            .padding(.vertical, 2)
+
+        case .list(let ordered, let start, let items):
+            VStack(alignment: .leading, spacing: 9) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    HStack(alignment: .top, spacing: 9) {
+                        listMarker(ordered: ordered, number: start + index, checked: item.checked, depth: depth,
+                                   numberWidth: ordered ? Self.orderedMarkerWidth(start + items.count - 1) : 0)
+                        markdownBlocks(item.blocks, color: color, spacing: 8, depth: depth + 1)
+                    }
+                }
+            }
+            .accessibilityIdentifier("chatMarkdownList")
+
+        case .codeBlock(let language, let code):
+            codeBlockView(language: language, code: code)
+
+        case .table(let table):
+            ChatMarkdownTableView(table: table, cell: tableCell)
+
+        case .rule:
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 1)
+                .padding(.vertical, 4)
+                .accessibilityIdentifier("chatMarkdownRule")
+
+        case .math(let tex):
+            mathBlockView(tex)
+
+        case .images(let items):
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        ChatMarkdownImage(store: store, alt: item.alt, source: item.source, path: resolveMessageFile(item.source)?.path)
+                    }
+                }
+            }
         }
-        if source.hasPrefix("<"), source.hasSuffix(">") { source = String(source.dropFirst().dropLast()) }
-        guard !alt.contains("]"), !source.isEmpty, !source.contains("\n") else { return nil }
-        return (alt, source)
+    }
+
+    static func headingSize(_ level: Int) -> CGFloat {
+        switch level {
+        case 1: return 22
+        case 2: return 19.5
+        case 3: return 17.5
+        default: return 15.5
+        }
+    }
+
+    private static func orderedMarkerWidth(_ largest: Int) -> CGFloat {
+        CGFloat("\(largest).".count) * 9.5
+    }
+
+    @ViewBuilder
+    private func listMarker(ordered: Bool, number: Int, checked: Bool?, depth: Int, numberWidth: CGFloat) -> some View {
+        if let checked {
+            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                .font(.system(size: 14.5))
+                .foregroundStyle(checked ? palette.accentBlue : palette.foregroundMuted)
+                .padding(.top, 2.5)
+                .accessibilityLabel(checked ? "Done" : "Not done")
+        } else if ordered {
+            Text("\(number).")
+                .font(.system(size: 15.5))
+                .monospacedDigit()
+                .foregroundStyle(palette.foregroundSubtle)
+                .frame(minWidth: numberWidth, alignment: .trailing)
+        } else {
+            Group {
+                switch depth % 3 {
+                case 0: Circle().fill(palette.foregroundMuted)
+                case 1: Circle().strokeBorder(palette.foregroundMuted, lineWidth: 1.2)
+                default: Rectangle().fill(palette.foregroundMuted)
+                }
+            }
+            .frame(width: 5, height: 5)
+            .padding(.top, 8)
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private func codeBlockView(language: String, code: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(palette.foregroundMuted)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code
+                    store.showToast("Copied code block")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.foregroundSubtle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Copy code")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(palette.header)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(palette.foreground)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+        }
+        .background(palette.panel, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 1))
+    }
+
+    private func mathBlockView(_ tex: String) -> some View {
+        let rendered = ChatMath.unicode(tex)
+        return Text(rendered)
+            .font(.system(size: 17, design: .serif))
+            .foregroundStyle(palette.foreground)
+            .multilineTextAlignment(.center)
+            .lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = rendered
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+                Button {
+                    UIPasteboard.general.string = tex
+                } label: {
+                    Label("Copy LaTeX", systemImage: "function")
+                }
+            }
+            .accessibilityIdentifier("chatMarkdownMath")
+    }
+
+    private func tableCell(_ text: String, header: Bool) -> SelectableMessageText {
+        SelectableMessageText(
+            markdown: text,
+            font: .systemFont(ofSize: 14, weight: header ? .semibold : .regular),
+            color: UIColor(palette.foreground),
+            lineSpacing: 2.5,
+            codeBackground: codeSpanBackground,
+            linkColor: UIColor(palette.accentBlue),
+            onQuote: selectionQuoteHandler,
+            onOpenLink: openMessageLink
+        )
+    }
+}
+
+/// GFM table: columns size to their widest cell (capped, longer cells wrap); wide tables scroll sideways.
+struct ChatMarkdownTableView: View {
+    let table: ChatMarkdownTable
+    let cell: (String, Bool) -> SelectableMessageText
+    @Environment(\.zcodePalette) private var palette
+
+    static let maxColumnWidth: CGFloat = 240
+    static let minColumnWidth: CGFloat = 28
+    private static let cellPadding: CGFloat = 10
+
+    private var columnWidths: [CGFloat] {
+        (0..<table.header.count).map { column in
+            let texts = [cell(table.header[column], true)] + table.rows.map { cell($0[column], false) }
+            let widest = texts.map { SelectableMessageText.naturalWidth($0.attributed) }.max() ?? 0
+            return min(Self.maxColumnWidth, max(Self.minColumnWidth, widest))
+        }
+    }
+
+    var body: some View {
+        let widths = columnWidths
+        ScrollView(.horizontal, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                row(table.header, header: true, widths: widths)
+                    .background(palette.surfaceHover)
+                ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
+                    Rectangle().fill(palette.border).frame(height: 1)
+                    row(cells, header: false, widths: widths)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
+            .padding(1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chatMarkdownTable")
+    }
+
+    private func row(_ cells: [String], header: Bool, widths: [CGFloat]) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(cells.enumerated()), id: \.offset) { column, text in
+                let alignment = Self.frameAlignment(table.alignments[column])
+                cell(text, header)
+                    .frame(width: widths[column], alignment: alignment)
+                    .padding(.horizontal, Self.cellPadding)
+                    .padding(.vertical, 7)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .overlay(alignment: .trailing) {
+                        if column < cells.count - 1 {
+                            Rectangle().fill(palette.border).frame(width: 1)
+                        }
+                    }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private static func frameAlignment(_ alignment: ChatMarkdownTable.Alignment) -> Alignment {
+        switch alignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
     }
 }
 

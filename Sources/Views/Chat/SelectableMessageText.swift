@@ -141,8 +141,9 @@ struct SelectableMessageText: UIViewRepresentable {
 
     static func render(markdown: String, font: UIFont, color: UIColor, lineSpacing: CGFloat, codeBackground: UIColor) -> NSAttributedString {
         let base = baseAttributes(font: font, color: color, lineSpacing: lineSpacing)
-        guard let parsed = try? AttributedString(markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
-            return NSAttributedString(string: markdown, attributes: base)
+        let source = ChatMath.replacingInlineMath(in: markdown)
+        guard let parsed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
+            return NSAttributedString(string: source, attributes: base)
         }
         let out = NSMutableAttributedString()
         for run in parsed.runs {
@@ -167,6 +168,33 @@ struct SelectableMessageText: UIViewRepresentable {
             }
             out.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attrs))
         }
+        autolink(out, codeBackground: codeBackground)
         return out
+    }
+
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    /// GFM autolinks: bare `https://…` URLs outside code spans become tappable.
+    private static func autolink(_ text: NSMutableAttributedString, codeBackground: UIColor) {
+        guard let linkDetector, text.string.contains("://") else { return }
+        let whole = NSRange(location: 0, length: text.length)
+        for match in linkDetector.matches(in: text.string, range: whole) {
+            guard let url = match.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { continue }
+            var occupied = false
+            text.enumerateAttributes(in: match.range) { attrs, _, stop in
+                if attrs[.link] != nil || attrs[.backgroundColor] as? UIColor == codeBackground {
+                    occupied = true
+                    stop.pointee = true
+                }
+            }
+            if !occupied { text.addAttribute(.link, value: url, range: match.range) }
+        }
+    }
+
+    /// Width the text needs on one line (table columns size to their widest cell, up to a cap).
+    static func naturalWidth(_ text: NSAttributedString) -> CGFloat {
+        let bounds = text.boundingRect(with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
+                                       options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        return ceil(bounds.width) + 1
     }
 }
